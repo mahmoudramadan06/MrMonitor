@@ -1,0 +1,17 @@
+# Server + agent (Python 3.10+). Pinned for reproducibility.
+fastapi==0.162.5
+uvicorn==0.40.0
+starlette==0.52.1
+pydantic==2.12.4
+sqlalchemy==2.0.58
+psutil==7.2.2
+websockets==15.0.1
+cryptography==46.0.3
+pyjwt==2.10.1
+python-multipart==0.0.20
+httpx==0.28.1
+pytest==9.0.1
+tzdata==2026.6  # IANA tz database: Windows Python has no system zoneinfo, needed for Africa/Cairo
+pywin32>=306; sys_platform == "win32"  # Windows service enumeration/control without PowerShell
+alembic==1.20.1  # schema migrations only - no create_all
+reportlab==4.2.5  # shift PDF reports (4.x has cp312 wheels; 3.6.8 fails to build on CI)

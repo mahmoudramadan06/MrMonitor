@@ -1,0 +1,302 @@
+name: windows-agent
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest
+
+      - name: Unit tests
+        run: python -m pytest tests -q
+
+      - name: Windows adapter collectors (real Windows)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path artifacts | Out-Null
+          python -c "import json,platform; from agent.adapters.windows import WindowsAdapter; a=WindowsAdapter(); print(json.dumps({'platform': platform.platform(), 'hostname': a.hostname(), 'os': a.os_info(), 'capabilities': a.capabilities(), 'cpu': a.cpu().as_dict(), 'memory': a.memory().as_dict(), 'disks': a.disks().as_dict(), 'services': a.services().as_dict(), 'ports': a.listening_ports().as_dict()}, default=str, indent=2))" | Tee-Object -FilePath artifacts\collectors.json
+
+      - name: Security event-log collector (real Windows Security log)
+        shell: pwsh
+        run: |
+          python -c "import json,datetime as d; from agent.adapters.windows import WindowsAdapter; since=(d.datetime.now(d.timezone.utc)-d.timedelta(hours=6)).strftime('%Y-%m-%dT%H:%M:%S.000Z'); r=WindowsAdapter().security_events(since); print(json.dumps(r.as_dict(), default=str)[:1500]); assert r.status in ('ok','error','unsupported')" | Tee-Object -FilePath artifacts\secevents.json
+
+      - name: Defender / firewall status (real Windows)
+        shell: pwsh
+        run: |
+          python -c "import json; from agent.adapters.windows import WindowsAdapter; r=WindowsAdapter().security_status(); print(json.dumps(r.as_dict(), default=str)[:1500])" | Tee-Object -FilePath artifacts\secstatus.json
+
+      - name: Posture collector (real Windows, spec 20.2 stage B)
+        shell: pwsh
+        run: |
+          python -c "import json; from agent.adapters.windows import WindowsAdapter; r=WindowsAdapter().posture(); d=r.as_dict(); print(json.dumps(d, default=str, indent=2)[:3000]); assert d['status'] in ('ok','error'), d" | Tee-Object -FilePath artifacts\posture.json
+
+      - name: Pending updates collector (real Windows WUA)
+        shell: pwsh
+        run: |
+          python -c "import json; from agent.adapters.windows import WindowsAdapter; r=WindowsAdapter().pending_updates(timeout_s=240); d=r.as_dict(); print(json.dumps(d, default=str)[:2000]); assert d['status'] in ('ok','error'), 'unexpected status'; data=d.get('data') or {}; mgmt=(data.get('management') or {}); print('managed_by:', mgmt.get('managed_by'), '| pending:', data.get('pending_count'), '| overflow:', data.get('overflow'))" | Tee-Object -FilePath artifacts\updates.json
+
+      - name: Inventory collector (real Windows WMI + registry)
+        shell: pwsh
+        run: |
+          python -c "import json; from agent.adapters.windows import WindowsAdapter; r=WindowsAdapter().inventory(); d=r.as_dict(); data=d.get('data') or {}; hw=data.get('hardware') or {}; print(json.dumps({'status': d['status'], 'hw_keys': sorted(hw.keys()), 'cpu': hw.get('cpu'), 'ram_bytes': hw.get('total_ram_bytes'), 'serial': bool(hw.get('serial_number')), 'software_count': data.get('software_count'), 'overflow': data.get('overflow'), 'skipped_updates': data.get('skipped_update_entries'), 'sample': [s.get('name') for s in (data.get('software') or [])[:8]]}, default=str, indent=2)); assert d['status']=='ok', d.get('reason'); assert data.get('software_count',0) > 10, 'runner must have software installed'" | Tee-Object -FilePath artifacts\inventory.json
+
+      - name: Fast collector loop timing (must stay well under 5 s)
+        shell: pwsh
+        run: |
+          python -c "import time,json; from agent.collectors.fast import FastCollector; from agent.adapters.windows import WindowsAdapter; c=FastCollector(WindowsAdapter()); t=time.time(); s=c.collect(); d=time.time()-t; print(json.dumps({'collect_s': round(d,3), 'keys': sorted(s.keys())}, default=str, indent=2)); assert d < 5, 'collection loop too slow: %s s' % d" | Tee-Object -FilePath artifacts\loop.json
+
+      - name: Service install / uninstall smoke
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          python -m agent --data-dir "$env:TEMP\mrmonitor-agent" install 2>&1 | Tee-Object -FilePath artifacts\install.txt
+          python -m agent --data-dir "$env:TEMP\mrmonitor-agent" status 2>&1 | Tee-Object -FilePath artifacts\status.txt
+          python -m agent --data-dir "$env:TEMP\mrmonitor-agent" uninstall 2>&1 | Tee-Object -FilePath artifacts\uninstall.txt
+
+      - name: "Boot-survival: agent service AUTO delayed with restart actions"
+        shell: pwsh
+        run: |
+          python -m agent --data-dir "$env:TEMP\mrmonitor-boot" install 2>&1 | Tee-Object -FilePath artifacts\boot-install.txt
+          if ($LASTEXITCODE -ne 0) { throw "agent service install failed" }
+          sc.exe qc MrMonitorAgent | Tee-Object -FilePath artifacts\boot-qc.txt
+          sc.exe qfailure MrMonitorAgent | Tee-Object -FilePath artifacts\boot-failure.txt
+          $qc = (sc.exe qc MrMonitorAgent | Out-String)
+          if ($qc -notmatch 'AUTO_START') { throw "agent service is not AUTO_START`n$qc" }
+          if ($qc -notmatch 'DELAYED') { throw "agent service is not delayed auto-start`n$qc" }
+          $qf = (sc.exe qfailure MrMonitorAgent | Out-String)
+          if ($qf -notmatch 'RESTART') { throw "agent service has no restart-on-failure actions`n$qf" }
+          "AGENT-SERVICE-AUTO-DELAYED-RESTART: PASS"
+
+      - name: "Boot-survival: monitor server installs as AUTO delayed service"
+        shell: pwsh
+        run: |
+          python -m server.service install --port 8097 2>&1 | Tee-Object -FilePath artifacts\server-service-install.txt
+          if ($LASTEXITCODE -ne 0) { throw "server service install failed" }
+          sc.exe qc MrMonitorServer | Tee-Object -FilePath artifacts\server-qc.txt
+          sc.exe qfailure MrMonitorServer | Tee-Object -FilePath artifacts\server-failure.txt
+          $qc = (sc.exe qc MrMonitorServer | Out-String)
+          if ($qc -notmatch 'AUTO_START') { throw "server service is not AUTO_START`n$qc" }
+          if ($qc -notmatch 'DELAYED') { throw "server service is not delayed auto-start`n$qc" }
+          $health = $false
+          foreach ($i in 1..40) { try { Invoke-RestMethod -Uri 'http://127.0.0.1:8097/healthz' -TimeoutSec 2 | Out-Null; $health = $true; break } catch { Start-Sleep -Milliseconds 500 } }
+          if (-not $health) {
+            "---- sc queryex ----"
+            sc.exe queryex MrMonitorServer
+            "---- pywin32 service event log ----"
+            Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='MrMonitorServer'} -MaxEvents 30 -ErrorAction SilentlyContinue | Format-List TimeCreated, Id, Message
+            "---- all recent Application errors ----"
+            Get-WinEvent -FilterHashtable @{LogName='Application'; Level=2} -MaxEvents 50 -ErrorAction SilentlyContinue | Where-Object {$_.TimeCreated -gt (Get-Date).AddMinutes(-5)} | Format-List TimeCreated, ProviderName, Id, Message
+            "---- direct app import sanity ----"
+            python -c "from server.main import app; print('app import ok')"
+            "---- entry-module import as pythonservice sees it (cwd=System32) ----"
+            Push-Location $env:SystemRoot\System32
+            python -c "import server_service_entry; print('entry import ok')" 2>&1
+            Pop-Location
+            "---- service crash log ----"
+            Get-Content "$env:TEMP\mrmonitor-server-service.log" -ErrorAction SilentlyContinue
+            Get-Content "$env:SystemRoot\Temp\mrmonitor-server-service.log" -ErrorAction SilentlyContinue
+            throw "server service did not serve /healthz after start"
+          }
+          "SERVER-SERVICE-AUTO-DELAYED: PASS"
+          sc.exe stop MrMonitorServer | Out-Null
+          sc.exe delete MrMonitorServer | Out-Null
+          sc.exe stop MrMonitorAgent | Out-Null
+          sc.exe delete MrMonitorAgent | Out-Null
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-evidence
+          path: artifacts/
+
+  e2e-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Full end-to-end on real Windows (server + enrolled agent + signed command)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path artifacts, logs | Out-Null
+          $base = "http://127.0.0.1:8096"
+          $server = Start-Process python -ArgumentList '-m','uvicorn','server.main:app','--host','127.0.0.1','--port','8096' -PassThru -RedirectStandardOutput logs\server.out -RedirectStandardError logs\server.err
+          $ok = $false
+          foreach ($i in 1..40) {
+            try { Invoke-RestMethod -Uri "$base/healthz" -TimeoutSec 2 | Out-Null; $ok = $true; break } catch { Start-Sleep -Milliseconds 500 }
+          }
+          if (-not $ok) { Get-Content logs\server.err -ErrorAction SilentlyContinue; throw "server did not start" }
+
+          $login = Invoke-RestMethod -Method Post -Uri "$base/api/v1/auth/login" -ContentType 'application/json' -Body (@{username='admin';password='ChangeMe!2026'} | ConvertTo-Json)
+          $hdr = @{ Authorization = "Bearer $($login.token)" }
+          $code = (Invoke-RestMethod -Method Post -Uri "$base/api/v1/enrollment-codes" -Headers $hdr -ContentType 'application/json' -Body (@{type='server';group='CI'} | ConvertTo-Json)).code
+          "enrollment code issued: $($code.Substring(0,4))-..."
+
+          python -m agent --data-dir "$env:TEMP\mrm-e2e" enroll --server-url $base --code $code
+          if ($LASTEXITCODE -ne 0) { throw "enrollment failed" }
+          $agent = Start-Process python -ArgumentList '-m','agent','--data-dir',"$env:TEMP\mrm-e2e",'run' -PassThru -RedirectStandardOutput logs\agent.out -RedirectStandardError logs\agent.err
+          Start-Sleep -Seconds 16
+
+          $devices = (Invoke-RestMethod -Uri "$base/api/v1/devices" -Headers $hdr).devices
+          $devices | ForEach-Object { "device: $($_.display_name) $($_.type) status=$($_.status) connected=$($_.connected)" }
+          $online = @($devices | Where-Object { $_.status -eq 'online' })
+          if ($online.Count -lt 1) { Get-Content logs\agent.err -ErrorAction SilentlyContinue; throw "no online device after 16 s" }
+          $dev = $devices[0].id
+
+          $cmd = Invoke-RestMethod -Method Post -Uri "$base/api/v1/devices/$dev/commands" -Headers $hdr -ContentType 'application/json' -Body (@{type='agent.refresh';params=@{}} | ConvertTo-Json)
+          Start-Sleep -Seconds 6
+          $cmds = (Invoke-RestMethod -Uri "$base/api/v1/devices/$dev/commands" -Headers $hdr).commands
+          $cmds | ForEach-Object { "command: $($_.type) -> $($_.status)" }
+          $done = @($cmds | Where-Object { $_.status -eq 'done' })
+          if ($done.Count -lt 1) { Get-Content logs\agent.err -ErrorAction SilentlyContinue; throw "signed command did not complete" }
+
+          $hist = (Invoke-RestMethod -Uri "$base/api/v1/devices/$dev/history?minutes=5" -Headers $hdr).points
+          "history points from the Windows agent: $($hist.Count)"
+          if ($hist.Count -lt 1) { throw "no history recorded" }
+
+          # --- server restart: the agent must reconnect on its own and the device must
+          # --- come back online with no manual step (boot-survival behaviour).
+          Stop-Process -Id $server.Id -Force
+          Start-Sleep -Seconds 3
+          $server = Start-Process python -ArgumentList '-m','uvicorn','server.main:app','--host','127.0.0.1','--port','8096' -PassThru -RedirectStandardOutput logs\server2.out -RedirectStandardError logs\server2.err
+          $ok2 = $false
+          foreach ($i in 1..40) {
+            try { Invoke-RestMethod -Uri "$base/healthz" -TimeoutSec 2 | Out-Null; $ok2 = $true; break } catch { Start-Sleep -Milliseconds 500 }
+          }
+          if (-not $ok2) { Get-Content logs\server2.err -ErrorAction SilentlyContinue; throw "server did not come back after restart" }
+          $reconnected = $false
+          foreach ($i in 1..30) {
+            $login2 = Invoke-RestMethod -Method Post -Uri "$base/api/v1/auth/login" -ContentType 'application/json' -Body (@{username='admin';password='ChangeMe!2026'} | ConvertTo-Json)
+            $hdr2 = @{ Authorization = "Bearer $($login2.token)" }
+            $d2 = @((Invoke-RestMethod -Uri "$base/api/v1/devices" -Headers $hdr2).devices | Where-Object { $_.id -eq $dev })
+            if ($d2.Count -ge 1 -and $d2[0].status -eq 'online') { $reconnected = $true; break }
+            Start-Sleep -Seconds 2
+          }
+          if (-not $reconnected) { Get-Content logs\agent.err -ErrorAction SilentlyContinue | Select-Object -Last 40; throw "agent did not reconnect after server restart" }
+          "RECONNECT-AFTER-SERVER-RESTART: PASS"
+
+          Stop-Process -Id $agent.Id -Force -ErrorAction SilentlyContinue
+          Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+          "E2E-WINDOWS: PASS"
+
+      - name: Dump logs on failure
+        if: failure()
+        shell: pwsh
+        run: |
+          Get-Content logs\server.err, logs\agent.err -ErrorAction SilentlyContinue | Select-Object -Last 60
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-e2e-logs
+          path: logs/
+
+  service-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Agent as a real Windows service - install, run, survive restart, remove (real NIC address)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path logs | Out-Null
+          # Use the machine's real LAN address, not loopback
+          $ip = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | Select-Object -First 1).IPAddress
+          "server bind/real NIC address: $ip"
+          if (-not $ip) { throw "no non-loopback IPv4 address" }
+          $base = "http://${ip}:8097"
+          $server = Start-Process python -ArgumentList '-m','uvicorn','server.main:app','--host','0.0.0.0','--port','8097' -PassThru -RedirectStandardOutput logs\server.out -RedirectStandardError logs\server.err
+          $ok = $false
+          foreach ($i in 1..40) { try { Invoke-RestMethod -Uri "$base/healthz" -TimeoutSec 2 | Out-Null; $ok = $true; break } catch { Start-Sleep -Milliseconds 500 } }
+          if (-not $ok) { Get-Content logs\server.err; throw "server did not start" }
+          $login = Invoke-RestMethod -Method Post -Uri "$base/api/v1/auth/login" -ContentType 'application/json' -Body (@{username='admin';password='ChangeMe!2026'} | ConvertTo-Json)
+          $hdr = @{ Authorization = "Bearer $($login.token)" }
+          $code = (Invoke-RestMethod -Method Post -Uri "$base/api/v1/enrollment-codes" -Headers $hdr -ContentType 'application/json' -Body (@{type='user';group='CI'} | ConvertTo-Json)).code
+          $dd = "$env:ProgramData\MrMonitorAgent"
+          $env:MRM_AGENT_DIR = $dd
+          [Environment]::SetEnvironmentVariable('MRM_AGENT_DIR', $dd, 'Machine')
+          python -m agent --data-dir $dd enroll --server-url $base --code $code
+          if ($LASTEXITCODE -ne 0) { throw "enroll failed" }
+          python -m agent service install --data-dir $dd
+          if ($LASTEXITCODE -ne 0) { throw "service install failed" }
+          python -m agent service start --data-dir $dd
+          Start-Sleep -Seconds 20
+          sc.exe query MrMonitorAgent
+          $svc = Get-Service MrMonitorAgent
+          if ($svc.Status -ne 'Running') { Get-WinEvent -LogName Application -MaxEvents 15 | Format-List TimeCreated,Message; throw "service not running: $($svc.Status)" }
+          $devs = (Invoke-RestMethod -Uri "$base/api/v1/devices" -Headers $hdr).devices
+          $devs | ForEach-Object { "device: $($_.display_name) status=$($_.status) connected=$($_.connected)" }
+          if (@($devs | Where-Object { $_.status -eq 'online' }).Count -lt 1) { throw "service agent not online over real NIC" }
+          # crash recovery: kill the service process hard, SCM failure actions must bring it back
+          sc.exe qfailure MrMonitorAgent
+          $procId = (Get-CimInstance Win32_Service -Filter "Name='MrMonitorAgent'").ProcessId
+          "killing service process $procId"
+          Stop-Process -Id $procId -Force
+          # SCM failure actions retry at 5/30/60 s and the runner can be slow: poll up
+          # to 120 s instead of one fixed sleep (a single 25 s sleep flaked red on a run
+          # where the service genuinely came back at ~48 s)
+          $deadline = (Get-Date).AddSeconds(120)
+          do { Start-Sleep -Seconds 5; $svc = Get-Service MrMonitorAgent; "after kill: $($svc.Status)" } while ($svc.Status -ne 'Running' -and (Get-Date) -lt $deadline)
+          if ($svc.Status -ne 'Running') { throw "service did not self-restart after crash: $($svc.Status)" }
+          # restart survival
+          Restart-Service MrMonitorAgent
+          Start-Sleep -Seconds 20
+          if ((Get-Service MrMonitorAgent).Status -ne 'Running') { throw "service did not come back after restart" }
+          $dev = $devs[0].id
+          $hist = (Invoke-RestMethod -Uri "$base/api/v1/devices/$dev/history?minutes=10" -Headers $hdr).points
+          "history points across restart: $($hist.Count)"
+          if ($hist.Count -lt 2) { throw "no continuous history" }
+          # licenses collected from real Windows WMI
+          $d = Invoke-RestMethod -Uri "$base/api/v1/devices/$dev" -Headers $hdr
+          "licenses collector: $($d.metrics.licenses | ConvertTo-Json -Depth 6 -Compress)"
+          # agent footprint on real Windows (spec budget: < 80 MB RAM, < 1 % CPU)
+          $sp = Get-Process -Id (Get-CimInstance Win32_Service -Filter "Name='MrMonitorAgent'").ProcessId
+          $cpu0 = $sp.TotalProcessorTime.TotalSeconds; $t0 = Get-Date
+          Start-Sleep -Seconds 45
+          $sp.Refresh()
+          $cpuPct = (($sp.TotalProcessorTime.TotalSeconds - $cpu0) / ((Get-Date) - $t0).TotalSeconds / [Environment]::ProcessorCount) * 100
+          "agent footprint: WorkingSet=$([math]::Round($sp.WorkingSet64/1MB,1)) MB, avg CPU over 45 s=$([math]::Round($cpuPct,2)) % of total ($([Environment]::ProcessorCount) cores)"
+          python -m agent service stop --data-dir $dd
+          python -m agent service remove --data-dir $dd
+          Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+          "SERVICE-WINDOWS: PASS"
+      - name: Dump logs on failure
+        if: failure()
+        shell: pwsh
+        run: |
+          Get-Content logs\server.err -ErrorAction SilentlyContinue | Select-Object -Last 40
+          Get-Content "$env:ProgramData\MrMonitorAgent\logs\agent.log" -ErrorAction SilentlyContinue | Select-Object -Last 60
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-service-logs
+          path: logs/

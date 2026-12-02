@@ -1,0 +1,28 @@
+# Spare CI for when GitHub Actions is unavailable (billing). Free CircleCI plan, private repo allowed.
+# It is inert until the repository is enabled in CircleCI. Linux checks only: the same gate as
+# scripts/verify_local.sh. The real-Windows checks stay in .github/workflows/windows.yml.
+version: 2.1
+jobs:
+  linux-gate:
+    docker:
+      - image: cimg/python:3.12
+    resource_class: medium
+    steps:
+      - checkout
+      - run:
+          name: Install dependencies
+          command: |
+            python -m pip install --upgrade pip
+            pip install -r requirements.txt
+      - run:
+          name: Unit tests and end-to-end scripts
+          command: VL_PART=1 scripts/verify_local.sh
+      - run:
+          name: Chaos, load with replay, API latency
+          command: VL_PART=2 scripts/verify_local.sh
+      - store_artifacts:
+          path: logs
+workflows:
+  gate:
+    jobs:
+      - linux-gate
